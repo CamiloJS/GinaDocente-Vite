@@ -47,6 +47,13 @@ import { auth, signInAnonymously, doc, setDoc, updateDoc, deleteDoc } from '../f
 import { runTransaction, collection, addDoc } from 'firebase/firestore'
 import AudioPlayer, { AudioRecordingVisualizer } from './AudioPlayer.jsx'
 import { saveDemoSandboxItem, removeDemoSandboxItem, loadDemoChatMessages, saveDemoChatMessages } from '../utils/demoData.js'
+import {
+    buildInitialEditState,
+    canSwitchWallPostType,
+    buildPostEditUpdates,
+    extractPostMediaSnapshot,
+    findOrphanedTempUrls
+} from '../utils/postEditHelpers.js'
 
 const TaskCard = React.memo(({
     task,
@@ -118,18 +125,46 @@ const TaskCard = React.memo(({
     const [isRenamingDoc, setIsRenamingDoc] = useState(false);
     const [customDocName, setCustomDocName] = useState('');
     const [isSavingDocName, setIsSavingDocName] = useState(false);
-    const [editTaskData, setEditTaskData] = useState({ 
-        title: task?.title || '', 
-        description: task?.description || '', 
-        fileName: task?.fileName || '',
-        dueDate: task?.dueDate || '', 
-        dueTime: task?.dueTime || '', 
-        allowLate: task?.allowLate || false, 
-        geniallyUrl: task?.geniallyUrl || '', 
-        hideDate: !!task?.hideDate,
-        targetGroupId: task?.targetGroupId || 'all',
-        targetGroupName: task?.targetGroupName || ''
-    });
+    const [editTaskData, setEditTaskData] = useState(() => buildInitialEditState(task));
+    const [isUploadingEditMedia, setIsUploadingEditMedia] = useState(null);
+    const [isSavingTaskEdit, setIsSavingTaskEdit] = useState(false);
+    const [isReplacingQuickDoc, setIsReplacingQuickDoc] = useState(false);
+    const [editMediaPanels, setEditMediaPanels] = useState({ image: false, video: false, audio: false, genially: false });
+    const [showEditImageUrlInput, setShowEditImageUrlInput] = useState(false);
+    const [editImageUrlDraft, setEditImageUrlDraft] = useState('');
+    const editTempUploadedUrlsRef = useRef([]);
+    const editDocInputRef = useRef(null);
+    const editImageAddInputRef = useRef(null);
+    const editImageReplaceInputRef = useRef(null);
+    const editImageReplaceIdxRef = useRef(0);
+    const editVideoInputRef = useRef(null);
+    const editAudioInputRef = useRef(null);
+    const quickReplaceDocInputRef = useRef(null);
+    const {
+        isRecording: recEditPost,
+        audioUrl: audioEditPost,
+        isUploading: upEditPost,
+        recordingTime: recTimeEditPost,
+        setAudioUrl: setAudioEditPost,
+        startRecording: startEditPost,
+        stopRecording: stopEditPost,
+        cancelRecording: cancelEditPost
+    } = useVoiceRecorder('tasks_audios', showMessage);
+    useEffect(() => {
+        if (audioEditPost && isEditingTask) {
+            if (!editTempUploadedUrlsRef.current.includes(audioEditPost)) {
+                editTempUploadedUrlsRef.current.push(audioEditPost);
+            }
+            setEditTaskData(prev => ({ ...prev, audioUrl: audioEditPost }));
+            setAudioEditPost('');
+        }
+    }, [audioEditPost, isEditingTask, setAudioEditPost]);
+    const [editCommentTitle, setEditCommentTitle] = useState('');
+    const [editCommentFileUrl, setEditCommentFileUrl] = useState('');
+    const [editCommentFileName, setEditCommentFileName] = useState('');
+    const [isUploadingEditCommentFile, setIsUploadingEditCommentFile] = useState(false);
+    const editCommentFileInputRef = useRef(null);
+    const editCommentTempUrlsRef = useRef([]);
     const [showKahootLiveModal, setShowKahootLiveModal] = useState(false);
     const [kahootModalStartInReview, setKahootModalStartInReview] = useState(false);
     const [isEditingKahootQuestions, setIsEditingKahootQuestions] = useState(false);
@@ -1886,92 +1921,397 @@ const TaskCard = React.memo(({
         setIsRenamingDoc(false);
     };
 
-    const handleSaveEditedTask = async () => {
-        if (!editTaskData.title.trim() || (!isKahoot && !isPoll && !isEvaluation && !isSlides && !isBook3D && !editTaskData.description.trim())) return showMessage("El título y la descripción no pueden estar vacíos.");
-        try {
-            const selectedGrpId = editTaskData.targetGroupId || 'all';
-            const matchedGrp = (academicGroups || []).find(g => {
-                if (!g) return false;
-                const cleanG = String(g.id || '').replace(/^acad_/i, '').trim().toLowerCase();
-                const cleanTarget = String(selectedGrpId).replace(/^acad_/i, '').trim().toLowerCase();
-                return String(g.id).toLowerCase() === String(selectedGrpId).toLowerCase() || cleanG === cleanTarget;
-            });
-            const selectedGrpName = matchedGrp ? matchedGrp.name : (selectedGrpId === 'all' ? 'Global' : (editTaskData.targetGroupName || ''));
-
-            const updates = { 
-                title: editTaskData.title.trim(), 
-                description: editTaskData.description.trim(),
-                geniallyUrl: editTaskData.geniallyUrl ? extractGeniallyUrl(editTaskData.geniallyUrl.trim()) : '',
-                hideDate: Boolean(editTaskData.hideDate),
-                targetGroupId: selectedGrpId,
-                targetGroupName: selectedGrpName
-            };
-            if (editTaskData.fileName !== undefined) {
-                updates.fileName = editTaskData.fileName.trim();
-            }
-            if (task.type !== 'post' && task.type !== 'kahoot' && !isSlides && !isBook3D) { updates.dueDate = editTaskData.dueDate; updates.dueTime = editTaskData.dueTime; updates.allowLate = editTaskData.allowLate; }
-            if (isKahoot && isEditingKahootQuestions) {
-                const validation = validateKahootConfig(editedKahootQuestions);
-                if (!validation.valid) {
-                    return showMessage(`⚠️ ${validation.error}`);
+    const uploadEditAsset = async (rawFile, { isImage = false, folder = 'posts', trackTemp = true } = {}) => {
+        if (!rawFile) return '';
+        let uploadedUrl = '';
+        if (isImage) {
+            const imgFile = await convertHeicToJpeg(rawFile);
+            if (imgFile.type !== 'image/gif') {
+                const compressed = await compressImage(imgFile, 1200, 1200, 0.75);
+                if (isDemoTask) {
+                    uploadedUrl = typeof compressed === 'string'
+                        ? compressed
+                        : (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(imgFile) : '');
+                } else {
+                    uploadedUrl = await uploadImageToStorage(compressed, folder);
                 }
-                const currentKahoot = task.kahoot || {};
-                const reconciledParticipants = reconcileKahootParticipantsAfterEdit(
-                    currentKahoot.participants || {},
-                    validation.normalizedQuestions
-                );
-                const clampedQIdx = Math.max(
-                    0,
-                    Math.min(
-                        Number(currentKahoot.currentQuestionIndex) || 0,
-                        Math.max(0, validation.normalizedQuestions.length - 1)
-                    )
-                );
-                updates.kahoot = {
-                    ...currentKahoot,
-                    questions: validation.normalizedQuestions,
-                    participants: reconciledParticipants,
-                    currentQuestionIndex: clampedQIdx,
-                    musicEnabled: currentKahoot.musicEnabled !== false,
-                    allowNicknameChange: currentKahoot.allowNicknameChange !== false,
-                    updatedAt: Date.now()
-                };
+            } else {
+                uploadedUrl = isDemoTask
+                    ? (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(imgFile) : '')
+                    : await uploadRawFileToStorage(imgFile, folder);
             }
+        } else {
+            uploadedUrl = isDemoTask
+                ? (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL(rawFile) : '')
+                : await uploadRawFileToStorage(rawFile, folder);
+        }
+        if (trackTemp && uploadedUrl && !isDemoTask && !editTempUploadedUrlsRef.current.includes(uploadedUrl)) {
+            editTempUploadedUrlsRef.current.push(uploadedUrl);
+        }
+        return uploadedUrl;
+    };
+
+    const handleStartEditTask = () => {
+        setEditTaskData(buildInitialEditState(task));
+        setEditMediaPanels({ image: false, video: false, audio: false, genially: false });
+        setShowEditImageUrlInput(false);
+        setEditImageUrlDraft('');
+        editTempUploadedUrlsRef.current = [];
+        if (isKahoot && task.kahoot) {
+            setEditedKahootQuestions(Array.isArray(task.kahoot.questions) ? task.kahoot.questions : []);
+            setIsEditingKahootQuestions(true);
+        }
+        setIsEditingTask(true);
+    };
+
+    const handleCancelEditTask = () => {
+        if (recEditPost) cancelEditPost();
+        if (!isDemoTask && editTempUploadedUrlsRef.current.length > 0) {
+            const orphaned = findOrphanedTempUrls(editTempUploadedUrlsRef.current, task);
+            orphaned.forEach((u) => { deleteFileFromStorage(u).catch(() => {}); });
+        }
+        editTempUploadedUrlsRef.current = [];
+        setIsEditingTask(false);
+        setIsEditingKahootQuestions(false);
+        setEditedKahootQuestions([]);
+        setEditMediaPanels({ image: false, video: false, audio: false, genially: false });
+        setShowEditImageUrlInput(false);
+        setEditImageUrlDraft('');
+        setEditTaskData(buildInitialEditState(task));
+    };
+
+    const handleEditDocUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsUploadingEditMedia('doc');
+        try {
+            const isImg = isImageLikeFile(file);
+            const url = await uploadEditAsset(file, { isImage: isImg, folder: 'posts', trackTemp: true });
+            if (url) {
+                setEditTaskData(prev => ({
+                    ...prev,
+                    fileUrl: url,
+                    pdfUrl: '',
+                    fileName: file.name || prev.fileName || 'Documento'
+                }));
+                showMessage("📄 Documento listo. Pulsa Guardar cambios para aplicarlo.");
+            }
+        } catch (err) {
+            console.error('Error al subir documento de reemplazo:', err);
+            showMessage("Hubo un error al subir el documento.");
+        } finally {
+            setIsUploadingEditMedia(null);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleEditAddImages = async (e) => {
+        const files = Array.from(e.target.files || []);
+        if (files.length === 0) return;
+        const currentImgs = Array.isArray(editTaskData.imageUrls) ? editTaskData.imageUrls : [];
+        const remainingSlots = Math.max(0, 4 - currentImgs.length);
+        if (remainingSlots <= 0) {
+            showMessage("ℹ️ Máximo 4 imágenes por publicación.");
+            if (e.target) e.target.value = '';
+            return;
+        }
+        setIsUploadingEditMedia('image');
+        try {
+            const toUpload = files.slice(0, remainingSlots);
+            const uploaded = [];
+            for (const f of toUpload) {
+                const url = await uploadEditAsset(f, { isImage: true, folder: 'posts', trackTemp: true });
+                if (url) uploaded.push(url);
+            }
+            if (uploaded.length > 0) {
+                setEditTaskData(prev => ({
+                    ...prev,
+                    imageUrls: [...(Array.isArray(prev.imageUrls) ? prev.imageUrls : []), ...uploaded].slice(0, 4)
+                }));
+            }
+        } catch (err) {
+            console.error('Error al subir imágenes en edición:', err);
+            showMessage("Hubo un error al subir las imágenes.");
+        } finally {
+            setIsUploadingEditMedia(null);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleEditReplaceImage = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const idx = editImageReplaceIdxRef.current;
+        setIsUploadingEditMedia('image');
+        try {
+            const url = await uploadEditAsset(file, { isImage: true, folder: 'posts', trackTemp: true });
+            if (url) {
+                setEditTaskData(prev => {
+                    const next = [...(Array.isArray(prev.imageUrls) ? prev.imageUrls : [])];
+                    if (idx >= 0 && idx < next.length) next[idx] = url;
+                    else next.push(url);
+                    return { ...prev, imageUrls: next.slice(0, 4) };
+                });
+            }
+        } catch (err) {
+            console.error('Error al reemplazar imagen:', err);
+            showMessage("Hubo un error al reemplazar la imagen.");
+        } finally {
+            setIsUploadingEditMedia(null);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleEditAddImageUrl = () => {
+        const cleanUrl = (editImageUrlDraft || '').trim();
+        if (!cleanUrl) return;
+        const currentImgs = Array.isArray(editTaskData.imageUrls) ? editTaskData.imageUrls : [];
+        if (currentImgs.length >= 4) {
+            return showMessage("ℹ️ Máximo 4 imágenes por publicación.");
+        }
+        setEditTaskData(prev => ({
+            ...prev,
+            imageUrls: [...(Array.isArray(prev.imageUrls) ? prev.imageUrls : []), cleanUrl].slice(0, 4)
+        }));
+        setEditImageUrlDraft('');
+        setShowEditImageUrlInput(false);
+    };
+
+    const handleEditVideoUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsUploadingEditMedia('video');
+        try {
+            const url = await uploadEditAsset(file, { isImage: false, folder: 'posts', trackTemp: true });
+            if (url) {
+                setEditTaskData(prev => ({ ...prev, videoUrl: url }));
+                showMessage("🎬 Video listo. Pulsa Guardar cambios para aplicarlo.");
+            }
+        } catch (err) {
+            console.error('Error al subir video en edición:', err);
+            showMessage("Hubo un error al subir el video.");
+        } finally {
+            setIsUploadingEditMedia(null);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleEditAudioUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsUploadingEditMedia('audio');
+        try {
+            const url = await uploadEditAsset(file, { isImage: false, folder: 'tasks_audios', trackTemp: true });
+            if (url) {
+                setEditTaskData(prev => ({ ...prev, audioUrl: url }));
+                showMessage("🎵 Audio listo. Pulsa Guardar cambios para aplicarlo.");
+            }
+        } catch (err) {
+            console.error('Error al subir audio en edición:', err);
+            showMessage("Hubo un error al subir el audio.");
+        } finally {
+            setIsUploadingEditMedia(null);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleQuickReplaceDoc = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsReplacingQuickDoc(true);
+        try {
+            const isImg = isImageLikeFile(file);
+            const newUrl = await uploadEditAsset(file, { isImage: isImg, folder: 'posts', trackTemp: false });
+            if (!newUrl) throw new Error('Empty URL');
+            const prevDocSnapshot = { fileUrl: task?.fileUrl || '', pdfUrl: task?.pdfUrl || '' };
+            await updateTaskDoc({
+                fileUrl: newUrl,
+                pdfUrl: '',
+                fileName: file.name || task?.fileName || 'Documento',
+                isEdited: true,
+                updatedAt: Date.now()
+            });
+            if (!isDemoTask) {
+                deleteReplacedStorageFiles(prevDocSnapshot, { fileUrl: newUrl, pdfUrl: '' }).catch(() => {});
+            }
+            if (isEditingTask) {
+                setEditTaskData(prev => ({
+                    ...prev,
+                    fileUrl: newUrl,
+                    pdfUrl: '',
+                    fileName: file.name || prev.fileName
+                }));
+            }
+            showMessage("✅ Documento reemplazado.");
+        } catch (err) {
+            console.error('Error al reemplazar documento:', err);
+            showMessage("Error al reemplazar el documento.");
+        } finally {
+            setIsReplacingQuickDoc(false);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleSaveEditedTask = async () => {
+        if (isSavingTaskEdit) return;
+        if (recEditPost) return showMessage("Detén la grabación de voz antes de guardar.");
+        if (isUploadingEditMedia || upEditPost) return showMessage("Espera a que termine de subir el archivo...");
+
+        const built = buildPostEditUpdates(task, editTaskData, {
+            academicGroups,
+            extractGeniallyUrlFn: extractGeniallyUrl,
+            isKahoot,
+            isPoll,
+            isEvaluation,
+            isSlides,
+            isBook3D,
+            editedKahootQuestions,
+            isEditingKahootQuestions,
+            validateKahootConfigFn: validateKahootConfig,
+            reconcileKahootParticipantsFn: reconcileKahootParticipantsAfterEdit
+        });
+
+        if (!built.valid) {
+            return showMessage(built.error);
+        }
+
+        setIsSavingTaskEdit(true);
+        try {
+            const updates = built.updates;
+            const mergedNextTask = { ...task, ...updates };
             if (!isDemoTask) {
                 deleteReplacedStorageFiles(
-                    { description: task.description, kahoot: task.kahoot },
-                    { description: updates.description, kahoot: updates.kahoot || task.kahoot }
+                    extractPostMediaSnapshot(task),
+                    extractPostMediaSnapshot(mergedNextTask)
                 ).catch(() => {});
+                const orphanedTemp = findOrphanedTempUrls(editTempUploadedUrlsRef.current, mergedNextTask);
+                orphanedTemp.forEach((u) => { deleteFileFromStorage(u).catch(() => {}); });
             }
             await updateTaskDoc(updates);
+            if (!isDemoTask && isEvaluation && task?.evaluationId) {
+                updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'evaluations', task.evaluationId), {
+                    title: updates.title,
+                    description: updates.description,
+                    dueDate: updates.dueDate || '',
+                    dueTime: updates.dueTime || '23:59',
+                    targetGroupId: updates.targetGroupId,
+                    targetGroupName: updates.targetGroupName
+                }).catch(() => {});
+            }
+            editTempUploadedUrlsRef.current = [];
             setIsEditingTask(false);
             if (isEditingKahootQuestions) setIsEditingKahootQuestions(false);
-            showMessage("Publicación actualizada.");
-        } catch (error) { showMessage("Hubo un error al actualizar."); }
+            showMessage("✅ Publicación actualizada.");
+        } catch (error) {
+            console.error("Error al actualizar publicación:", error);
+            showMessage("Hubo un error al actualizar.");
+        } finally {
+            setIsSavingTaskEdit(false);
+        }
+    };
+
+    const handleEditCommentFileUpload = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        setIsUploadingEditCommentFile(true);
+        try {
+            const isImg = isImageLikeFile(file);
+            const url = await uploadEditAsset(file, { isImage: isImg, folder: 'comments', trackTemp: false });
+            if (url) {
+                if (!isDemoTask && !editCommentTempUrlsRef.current.includes(url)) {
+                    editCommentTempUrlsRef.current.push(url);
+                }
+                setEditCommentFileUrl(url);
+                setEditCommentFileName(file.name || 'Documento adjunto');
+            }
+        } catch (err) {
+            console.error('Error subiendo archivo en edición de comentario:', err);
+            showMessage("Hubo un error al subir el archivo.");
+        } finally {
+            setIsUploadingEditCommentFile(false);
+            if (e.target) e.target.value = '';
+        }
+    };
+
+    const handleCancelEditComment = () => {
+        if (!isDemoTask && editCommentTempUrlsRef.current.length > 0) {
+            const currentComments = task.comments || [];
+            const originalComment = currentComments.find((c, i) => (c.id || `old-${i}`) === editingCommentId);
+            const origUrl = originalComment?.fileUrl || '';
+            editCommentTempUrlsRef.current.forEach((u) => {
+                if (u && u !== origUrl) deleteFileFromStorage(u).catch(() => {});
+            });
+        }
+        editCommentTempUrlsRef.current = [];
+        setEditingCommentId(null);
+        setEditCommentTitle('');
+        setEditCommentFileUrl('');
+        setEditCommentFileName('');
     };
 
     const saveEditedComment = async () => {
-        if (!editCommentText.trim()) return;
-        if (await checkBadWordsAsync(editCommentText)) {
+        if (isUploadingEditCommentFile) {
+            showMessage("Espera a que termine de subir el archivo...");
+            return;
+        }
+        const cleanText = (editCommentText || '').trim();
+        const cleanTitle = (editCommentTitle || '').trim();
+        const cleanFileUrl = (editCommentFileUrl || '').trim();
+        const cleanFileName = cleanFileUrl ? ((editCommentFileName || '').trim() || 'Documento adjunto') : '';
+        if (!cleanText && !cleanFileUrl) return;
+        const textToCheck = [cleanTitle, cleanText].filter(Boolean).join(' ');
+        if (textToCheck && await checkBadWordsAsync(textToCheck)) {
             showMessage("Comentario bloqueado: Lenguaje inapropiado.");
             return;
         }
         const currentComments = task.comments || [];
+        let replacedOldUrl = '';
         const updatedComments = currentComments.map((c, i) => {
             const cid = c.id || `old-${i}`;
             if (cid === editingCommentId) {
                 const history = c.editHistory || [];
-                return { ...c, text: editCommentText.trim(), isEdited: true, editHistory: [{ text: c.text || '', date: Date.now() }, ...history] };
+                if (c.fileUrl && c.fileUrl !== cleanFileUrl) {
+                    replacedOldUrl = c.fileUrl;
+                }
+                const nextComment = {
+                    ...c,
+                    text: cleanText,
+                    fileUrl: cleanFileUrl,
+                    fileName: cleanFileName,
+                    isEdited: true,
+                    editHistory: [{
+                        text: c.text || '',
+                        title: c.title || '',
+                        fileName: c.fileName || '',
+                        date: Date.now()
+                    }, ...history]
+                };
+                if (cleanTitle || c.title) {
+                    nextComment.title = cleanTitle;
+                }
+                return nextComment;
             }
             return c;
         });
         try {
             await updateTaskDoc({ comments: updatedComments });
+            if (!isDemoTask) {
+                if (replacedOldUrl) {
+                    deleteFileFromStorage(replacedOldUrl).catch(() => {});
+                }
+                editCommentTempUrlsRef.current.forEach((u) => {
+                    if (u && u !== cleanFileUrl) deleteFileFromStorage(u).catch(() => {});
+                });
+            }
+            editCommentTempUrlsRef.current = [];
         } catch (err) {
             console.error("Error al guardar comentario editado:", err);
             showMessage("Error al guardar edición del comentario.");
         } finally {
             setEditingCommentId(null);
+            setEditCommentTitle('');
+            setEditCommentFileUrl('');
+            setEditCommentFileName('');
         }
     };
 
@@ -2552,11 +2892,23 @@ const TaskCard = React.memo(({
                             <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
                                 {isEditingTask ? (
                                     <>
-                                        <button onClick={handleSaveEditedTask} className="p-1 rounded-lg bg-green-50 dark:bg-green-950/40 text-green-600 dark:text-green-400 hover:scale-110 transition-transform shadow-xs" title="Guardar cambios">
-                                            <CheckLine size={16}/>
+                                        <button
+                                            type="button"
+                                            onClick={handleSaveEditedTask}
+                                            disabled={isSavingTaskEdit || Boolean(isUploadingEditMedia) || upEditPost}
+                                            className="p-1 rounded-lg bg-green-50 dark:bg-green-950/40 text-green-600 dark:text-green-400 hover:scale-110 transition-transform shadow-xs disabled:opacity-50"
+                                            title="Guardar cambios"
+                                        >
+                                            {isSavingTaskEdit ? <Loader2 size={16} className="animate-spin" /> : <CheckLine size={16} />}
                                         </button>
-                                        <button onClick={() => { setIsEditingTask(false); setIsEditingKahootQuestions(false); setEditedKahootQuestions([]); setEditTaskData({title: task.title, description: task.description, fileName: task.fileName || '', dueDate: task.dueDate || '', dueTime: task.dueTime || '', allowLate: task.allowLate || false, geniallyUrl: task.geniallyUrl || '', hideDate: !!task.hideDate, targetGroupId: task.targetGroupId || 'all', targetGroupName: task.targetGroupName || ''}); }} className="p-1 rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-400 hover:text-red-500 hover:scale-110 transition-transform shadow-xs" title="Cancelar">
-                                            <XLine size={16}/>
+                                        <button
+                                            type="button"
+                                            onClick={handleCancelEditTask}
+                                            disabled={isSavingTaskEdit}
+                                            className="p-1 rounded-lg bg-gray-100 dark:bg-gray-800 text-gray-400 hover:text-red-500 hover:scale-110 transition-transform shadow-xs disabled:opacity-50"
+                                            title="Cancelar"
+                                        >
+                                            <XLine size={16} />
                                         </button>
                                     </>
                                 ) : (
@@ -2564,25 +2916,7 @@ const TaskCard = React.memo(({
                                         <button onClick={togglePin} className={`p-1 rounded-lg transition-colors ${task.isPinned ? 'text-amber-500 bg-amber-50 dark:bg-amber-950/40' : 'text-gray-400 hover:text-amber-500 hover:bg-gray-100 dark:hover:bg-gray-800'}`} title={task.isPinned ? 'Desfijar' : 'Fijar'}>
                                             <Pin size={15} />
                                         </button>
-                                        <button onClick={() => {
-                                            setEditTaskData({
-                                                title: task?.title || '',
-                                                description: task?.description || '',
-                                                fileName: task?.fileName || '',
-                                                dueDate: task?.dueDate || '',
-                                                dueTime: task?.dueTime || '',
-                                                allowLate: task?.allowLate || false,
-                                                geniallyUrl: task?.geniallyUrl || '',
-                                                hideDate: !!task?.hideDate,
-                                                targetGroupId: task?.targetGroupId || 'all',
-                                                targetGroupName: task?.targetGroupName || ''
-                                            });
-                                            if (isKahoot && task.kahoot) {
-                                                setEditedKahootQuestions(Array.isArray(task.kahoot.questions) ? task.kahoot.questions : []);
-                                                setIsEditingKahootQuestions(true);
-                                            }
-                                            setIsEditingTask(true);
-                                        }} className="p-1 rounded-lg text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors" title="Editar">
+                                        <button onClick={handleStartEditTask} className="p-1 rounded-lg text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors" title="Editar publicación completa">
                                             <Edit3 size={15} />
                                         </button>
                                         <button onClick={() => confirmAction("¿Desea eliminar esta publicación definitivamente?", async () => {
@@ -2664,7 +2998,7 @@ const TaskCard = React.memo(({
 
             {/* Título de la Tarea / Publicación y Botones de Traducir/Escuchar */}
             {isEditingTask ? (
-                <div className="space-y-2 mb-2 w-full">
+                <div className="space-y-2.5 mb-2.5 w-full">
                     {/* Reasignación de Grupo/Materia para el docente */}
                     {role === 'teacher' && (
                         <div className="p-2.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 text-xs">
@@ -2706,6 +3040,78 @@ const TaskCard = React.memo(({
                             </select>
                         </div>
                     )}
+
+                    {/* Cambio de tipo de publicación (Publicación / Tarea / Foro) */}
+                    {canSwitchWallPostType(task) && (
+                        <div className="flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 text-xs">
+                            <span className="font-bold text-gray-600 dark:text-gray-300 mr-1">Tipo:</span>
+                            {[
+                                { id: 'post', label: 'Publicación' },
+                                { id: 'task', label: 'Tarea' },
+                                { id: 'forum', label: 'Foro' }
+                            ].map((opt) => {
+                                const isActive = (editTaskData.type || task.type || 'task') === opt.id;
+                                return (
+                                    <button
+                                        key={opt.id}
+                                        type="button"
+                                        onClick={() => setEditTaskData(prev => ({ ...prev, type: opt.id }))}
+                                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                                            isActive
+                                                ? 'bg-[#AD3333] text-white border-[#AD3333] shadow-2xs'
+                                                : 'bg-white dark:bg-gray-800 text-gray-600 dark:text-gray-300 border-gray-200 dark:border-gray-700 hover:border-gray-300'
+                                        }`}
+                                    >
+                                        {opt.label}
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    )}
+
+                    {/* Acceso directo al estudio especializado cuando aplica */}
+                    {role === 'teacher' && ((isBook3D && typeof onOpenBooksTab === 'function') || (isSlides && typeof onOpenReviewsTab === 'function') || (isEvaluation && typeof onOpenEvaluationsTab === 'function')) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/50 text-xs">
+                            <span className="font-semibold text-amber-900 dark:text-amber-200">
+                                {isBook3D
+                                    ? 'Puedes editar páginas, portada o PDF completo desde el módulo de Libros.'
+                                    : isSlides
+                                        ? 'Puedes editar las diapositivas o subir otro archivo desde Presentaciones.'
+                                        : 'Puedes editar las preguntas o ajustes de la evaluación desde Evaluaciones.'}
+                            </span>
+                            {isBook3D && typeof onOpenBooksTab === 'function' && (
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenBooksTab(linkedBook)}
+                                    className="px-3 py-1.5 rounded-lg font-bold bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] flex items-center gap-1.5 cursor-pointer"
+                                >
+                                    <BookOpen size={12} />
+                                    <span>Abrir editor del libro</span>
+                                </button>
+                            )}
+                            {isSlides && typeof onOpenReviewsTab === 'function' && (
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenReviewsTab(effectiveLinkedReview || task)}
+                                    className="px-3 py-1.5 rounded-lg font-bold bg-[#AD3333] hover:bg-[#932828] text-white text-[11px] flex items-center gap-1.5 cursor-pointer"
+                                >
+                                    <NavSlides size={12} />
+                                    <span>Abrir editor de diapositivas</span>
+                                </button>
+                            )}
+                            {isEvaluation && typeof onOpenEvaluationsTab === 'function' && (
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenEvaluationsTab()}
+                                    className="px-3 py-1.5 rounded-lg font-bold bg-[#AD3333] hover:bg-[#932828] text-white text-[11px] flex items-center gap-1.5 cursor-pointer"
+                                >
+                                    <ClipboardList size={12} />
+                                    <span>Ir a Evaluaciones</span>
+                                </button>
+                            )}
+                        </div>
+                    )}
+
                     <input 
                         value={editTaskData.title} 
                         onChange={e => setEditTaskData({...editTaskData, title: e.target.value})} 
@@ -2749,71 +3155,521 @@ const TaskCard = React.memo(({
                 </div>
             )}
 
-            {/* Edición de Fecha Límite en modo edición */}
-            {(isTaskType || isEvaluation) && isEditingTask && (
-                <div className="flex flex-wrap gap-2 mb-3 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 items-center text-xs">
-                    <input type="date" value={editTaskData.dueDate} onChange={e => setEditTaskData({...editTaskData, dueDate: e.target.value})} className="py-1 px-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs" />
-                    <input type="time" value={editTaskData.dueTime} onChange={e => setEditTaskData({...editTaskData, dueTime: e.target.value})} className="py-1 px-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs" />
-                    <label className="flex items-center gap-1.5 cursor-pointer font-bold text-gray-700 dark:text-gray-300 ml-1">
-                        <input type="checkbox" checked={editTaskData.allowLate} onChange={e => setEditTaskData({...editTaskData, allowLate: e.target.checked})} className="w-3.5 h-3.5 accent-[#AD3333]" />
-                        Entregas tardías
-                    </label>
-                </div>
-            )}
+            {/* Edición completa de fecha límite, ocultar fecha, descripción, encuesta y multimedia */}
+            {isEditingTask && (() => {
+                const effectiveEditType = canSwitchWallPostType(task)
+                    ? (editTaskData.type || task.type || 'task')
+                    : (task.type || 'task');
+                const showDueControls = effectiveEditType === 'task' || effectiveEditType === 'forum' || isPoll || isEvaluation;
+                const editImages = Array.isArray(editTaskData.imageUrls) ? editTaskData.imageUrls : [];
+                const editPollOpts = Array.isArray(editTaskData.pollOptions) ? editTaskData.pollOptions : [];
 
-            {/* Opción Docente: Ocultar día/fecha/hora en edición */}
-            {role === 'teacher' && isEditingTask && (
-                <div className="flex items-center gap-2 mb-3 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 text-xs">
-                    <label className="flex items-center gap-2 cursor-pointer font-bold text-gray-700 dark:text-gray-300 select-none">
-                        <input 
-                            type="checkbox" 
-                            checked={Boolean(editTaskData.hideDate)} 
-                            onChange={e => setEditTaskData(prev => ({ ...prev, hideDate: e.target.checked }))} 
-                            className="w-4 h-4 rounded accent-[#AD3333]" 
-                        />
-                        <span className="flex items-center gap-1.5">
-                            <EyeOff size={13} className="text-amber-500" />
-                            Ocultar día, fecha y hora de la publicación
-                        </span>
-                    </label>
-                </div>
-            )}
+                return (
+                    <div className="space-y-3 my-2 w-full">
+                        {showDueControls && (
+                            <div className="flex flex-wrap gap-2 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 items-center text-xs">
+                                <Clock size={14} className="text-[#AD3333] dark:text-red-400 shrink-0" />
+                                <span className="font-bold text-gray-700 dark:text-gray-300">Cierre:</span>
+                                <input type="date" value={editTaskData.dueDate || ''} onChange={e => setEditTaskData(prev => ({...prev, dueDate: e.target.value}))} className="py-1 px-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs" />
+                                <input type="time" value={editTaskData.dueTime || ''} onChange={e => setEditTaskData(prev => ({...prev, dueTime: e.target.value}))} className="py-1 px-2 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs" />
+                                {editTaskData.dueDate && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setEditTaskData(prev => ({ ...prev, dueDate: '', dueTime: '' }))}
+                                        className="px-2 py-1 rounded-lg text-[10.5px] font-bold bg-gray-200 dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:bg-red-100 hover:text-red-600 transition-colors cursor-pointer"
+                                        title="Quitar fecha límite"
+                                    >
+                                        Quitar fecha
+                                    </button>
+                                )}
+                                {!isPoll && (
+                                    <label className="flex items-center gap-1.5 cursor-pointer font-bold text-gray-700 dark:text-gray-300 ml-1">
+                                        <input type="checkbox" checked={Boolean(editTaskData.allowLate)} onChange={e => setEditTaskData(prev => ({...prev, allowLate: e.target.checked}))} className="w-3.5 h-3.5 accent-[#AD3333]" />
+                                        Entregas tardías
+                                    </label>
+                                )}
+                            </div>
+                        )}
 
-            {/* Opción Docente: Nombre de documento adjunto en edición */}
-            {role === 'teacher' && isEditingTask && (task.fileUrl || task.pdfUrl || task.fileName) && (
-                <div className="flex flex-wrap items-center gap-2 mb-3 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 text-xs">
-                    <FileDocIcon size={16} className="text-[#AD3333] dark:text-red-400 shrink-0" />
-                    <span className="font-bold text-gray-700 dark:text-gray-300 shrink-0">Nombre del archivo:</span>
-                    <input 
-                        type="text" 
-                        value={editTaskData.fileName || ''} 
-                        onChange={e => setEditTaskData(prev => ({ ...prev, fileName: e.target.value }))} 
-                        placeholder="Ej: Instrucciones MODO OFFLINE" 
-                        className="flex-1 min-w-[160px] py-1 px-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-gray-100 outline-none focus:ring-2 focus:ring-blue-500" 
-                    />
-                    <button
-                        type="button"
-                        onClick={() => setEditTaskData(prev => ({ ...prev, fileName: cleanDisplayDocName(prev.fileName || '', true) }))}
-                        className="px-2 py-1 rounded-lg text-[10px] font-bold bg-gray-200 dark:bg-gray-750 text-gray-700 dark:text-gray-300 hover:bg-gray-300 dark:hover:bg-gray-700 transition-colors shrink-0 cursor-pointer shadow-2xs"
-                        title="Quitar extensión .pdf del nombre visual"
-                    >
-                        Quitar .pdf
-                    </button>
-                </div>
-            )}
+                        {role === 'teacher' && (
+                            <div className="flex items-center gap-2 p-2.5 rounded-xl bg-gray-50 dark:bg-gray-900 border border-gray-200 dark:border-gray-800 text-xs">
+                                <label className="flex items-center gap-2 cursor-pointer font-bold text-gray-700 dark:text-gray-300 select-none">
+                                    <input 
+                                        type="checkbox" 
+                                        checked={Boolean(editTaskData.hideDate)} 
+                                        onChange={e => setEditTaskData(prev => ({ ...prev, hideDate: e.target.checked }))} 
+                                        className="w-4 h-4 rounded accent-[#AD3333]" 
+                                    />
+                                    <span className="flex items-center gap-1.5">
+                                        <EyeOff size={13} className="text-amber-500" />
+                                        Ocultar día, fecha y hora de la publicación
+                                    </span>
+                                </label>
+                            </div>
+                        )}
 
-            {/* Descripción / Contenido con ancho 100% natural */}
-            {isEditingTask ? (
-                <div className="my-2 w-full">
-                    <RichVisualEditor 
-                        value={editTaskData.description} 
-                        onChange={newDesc => setEditTaskData(prev => ({ ...prev, description: newDesc }))} 
-                        placeholder="Descripción..."
-                        isDarkMode={isDarkMode}
-                        minHeight="100px"
-                    />
-                </div>
-            ) : (
+                        <div className="w-full">
+                            <RichVisualEditor 
+                                value={editTaskData.description} 
+                                onChange={newDesc => setEditTaskData(prev => ({ ...prev, description: newDesc }))} 
+                                placeholder="Descripción o instrucciones..."
+                                isDarkMode={isDarkMode}
+                                minHeight="100px"
+                            />
+                        </div>
+
+                        {/* Editor completo de encuesta */}
+                        {isPoll && (
+                            <div className="p-3 rounded-2xl border border-indigo-200 dark:border-indigo-800/60 bg-indigo-50/40 dark:bg-indigo-950/20 space-y-2.5 text-xs">
+                                <div className="flex items-center justify-between flex-wrap gap-2">
+                                    <span className="font-extrabold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                                        <BarChart2 size={14} className="text-indigo-600 dark:text-indigo-400" />
+                                        Opciones de la encuesta
+                                    </span>
+                                    <label className="flex items-center gap-1.5 cursor-pointer font-bold text-gray-700 dark:text-gray-300">
+                                        <input
+                                            type="checkbox"
+                                            checked={Boolean(editTaskData.pollIsMultipleChoice)}
+                                            onChange={e => setEditTaskData(prev => ({ ...prev, pollIsMultipleChoice: e.target.checked }))}
+                                            className="w-3.5 h-3.5 accent-indigo-600"
+                                        />
+                                        Permitir selección múltiple
+                                    </label>
+                                </div>
+                                <div className="space-y-2">
+                                    {editPollOpts.map((opt, idx) => (
+                                        <div key={opt.id || idx} className="flex items-center gap-2">
+                                            <span className="text-[11px] font-bold text-gray-400 w-5 text-center shrink-0">{idx + 1}.</span>
+                                            <input
+                                                type="text"
+                                                value={opt.text || ''}
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    setEditTaskData(prev => ({
+                                                        ...prev,
+                                                        pollOptions: (prev.pollOptions || []).map((o, i) => i === idx ? { ...o, text: val } : o)
+                                                    }));
+                                                }}
+                                                placeholder={`Opción ${idx + 1}...`}
+                                                className="flex-1 py-1.5 px-2.5 rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-xs text-gray-900 dark:text-gray-100 outline-none focus:ring-2 focus:ring-indigo-500"
+                                            />
+                                            {Array.isArray(opt.voterIds) && opt.voterIds.length > 0 && (
+                                                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 shrink-0">
+                                                    {opt.voterIds.length} {opt.voterIds.length === 1 ? 'voto' : 'votos'}
+                                                </span>
+                                            )}
+                                            {editPollOpts.length > 2 && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditTaskData(prev => ({
+                                                        ...prev,
+                                                        pollOptions: (prev.pollOptions || []).filter((_, i) => i !== idx)
+                                                    }))}
+                                                    className="p-1.5 rounded-lg text-gray-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
+                                                    title="Eliminar opción"
+                                                >
+                                                    <Trash2 size={13} />
+                                                </button>
+                                            )}
+                                        </div>
+                                    ))}
+                                </div>
+                                {editPollOpts.length < 8 && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setEditTaskData(prev => ({
+                                            ...prev,
+                                            pollOptions: [...(prev.pollOptions || []), { id: `opt_${Date.now()}_${(prev.pollOptions || []).length}`, text: '', voterIds: [] }]
+                                        }))}
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-gray-800 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] hover:bg-indigo-50 dark:hover:bg-indigo-950/40 cursor-pointer"
+                                    >
+                                        <Plus size={13} />
+                                        <span>Agregar opción</span>
+                                    </button>
+                                )}
+                            </div>
+                        )}
+
+                        {/* Panel completo de archivos y multimedia */}
+                        {!isBook3D && (
+                            <div className="p-3 rounded-2xl border border-gray-200 dark:border-gray-800 bg-gray-50/80 dark:bg-gray-900/70 space-y-3 text-xs">
+                                <input ref={editDocInputRef} type="file" onChange={handleEditDocUpload} className="hidden" />
+                                <input ref={editImageAddInputRef} type="file" multiple accept="image/*,.heic,.heif,image/heic,image/heif" onChange={handleEditAddImages} className="hidden" />
+                                <input ref={editImageReplaceInputRef} type="file" accept="image/*,.heic,.heif,image/heic,image/heif" onChange={handleEditReplaceImage} className="hidden" />
+                                <input ref={editVideoInputRef} type="file" accept="video/*" onChange={handleEditVideoUpload} className="hidden" />
+                                <input ref={editAudioInputRef} type="file" accept="audio/*" onChange={handleEditAudioUpload} className="hidden" />
+
+                                <div className="flex items-center justify-between flex-wrap gap-2">
+                                    <span className="font-extrabold text-gray-800 dark:text-gray-200 flex items-center gap-1.5">
+                                        <PaperclipIcon size={14} className="text-[#AD3333] dark:text-red-400" />
+                                        Archivos y multimedia de la publicación
+                                    </span>
+                                    {(isUploadingEditMedia || upEditPost) && (
+                                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                                            <Loader2 size={12} className="animate-spin" />
+                                            <span>Subiendo archivo...</span>
+                                        </span>
+                                    )}
+                                </div>
+
+                                {/* Documento adjunto: reemplazar, renombrar o quitar */}
+                                <div className="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 space-y-2">
+                                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                                        <span className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                                            <FileDocIcon size={15} className="text-[#AD3333] dark:text-red-400" />
+                                            Documento adjunto
+                                        </span>
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                            <button
+                                                type="button"
+                                                onClick={() => editDocInputRef.current?.click()}
+                                                disabled={Boolean(isUploadingEditMedia)}
+                                                className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-[11px] inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                                            >
+                                                {isUploadingEditMedia === 'doc' ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+                                                <span>{editTaskData.fileUrl ? 'Reemplazar archivo' : 'Subir documento'}</span>
+                                            </button>
+                                            {editTaskData.fileUrl && (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setEditTaskData(prev => ({ ...prev, fileUrl: '', pdfUrl: '', fileName: '' }))}
+                                                    className="px-2 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 font-bold text-[11px] inline-flex items-center gap-1 transition-colors cursor-pointer"
+                                                    title="Quitar documento adjunto"
+                                                >
+                                                    <Trash2 size={12} />
+                                                    <span>Quitar</span>
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                    {editTaskData.fileUrl ? (
+                                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                                            <span className="font-semibold text-gray-500 dark:text-gray-400 shrink-0">Nombre visible:</span>
+                                            <input
+                                                type="text"
+                                                value={editTaskData.fileName || ''}
+                                                onChange={e => setEditTaskData(prev => ({ ...prev, fileName: e.target.value }))}
+                                                placeholder="Ej: Guía Unidad 1"
+                                                className="flex-1 min-w-[160px] py-1 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs text-gray-900 dark:text-gray-100 outline-none focus:ring-2 focus:ring-blue-500"
+                                            />
+                                            <button
+                                                type="button"
+                                                onClick={() => setEditTaskData(prev => ({ ...prev, fileName: cleanDisplayDocName(prev.fileName || '', true) }))}
+                                                className="px-2 py-1 rounded-lg text-[10px] font-bold bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-200 dark:hover:bg-gray-600 transition-colors shrink-0 cursor-pointer"
+                                                title="Quitar extensión .pdf del nombre visual"
+                                            >
+                                                Quitar .pdf
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+                                            No hay documento adjunto. Puedes subir PDF, Word, Excel, PowerPoint u otro archivo.
+                                        </p>
+                                    )}
+                                </div>
+
+                                {/* Imágenes adjuntas (hasta 4) */}
+                                {(editImages.length > 0 || editMediaPanels.image) && (
+                                    <div className="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 space-y-2">
+                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                            <span className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                                                <ImageIcon size={14} className="text-emerald-600 dark:text-emerald-400" />
+                                                Imágenes ({editImages.length}/4)
+                                            </span>
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                {editImages.length < 4 && (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => editImageAddInputRef.current?.click()}
+                                                            disabled={Boolean(isUploadingEditMedia)}
+                                                            className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                        >
+                                                            {isUploadingEditMedia === 'image' ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
+                                                            <span>Subir imagen</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setShowEditImageUrlInput(prev => !prev)}
+                                                            className="px-2.5 py-1 rounded-lg bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                            <Link2 size={12} />
+                                                            <span>Pegar URL</span>
+                                                        </button>
+                                                    </>
+                                                )}
+                                            </div>
+                                        </div>
+
+                                        {showEditImageUrlInput && editImages.length < 4 && (
+                                            <div className="flex items-center gap-1.5">
+                                                <input
+                                                    type="url"
+                                                    value={editImageUrlDraft}
+                                                    onChange={e => setEditImageUrlDraft(e.target.value)}
+                                                    placeholder="https://... enlace de imagen"
+                                                    className="flex-1 py-1 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
+                                                />
+                                                <button
+                                                    type="button"
+                                                    onClick={handleEditAddImageUrl}
+                                                    className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold text-[11px] cursor-pointer"
+                                                >
+                                                    Añadir
+                                                </button>
+                                            </div>
+                                        )}
+
+                                        {editImages.length > 0 && (
+                                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                                                {editImages.map((imgUrl, idx) => (
+                                                    <div key={`${imgUrl}-${idx}`} className="relative rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700 bg-gray-100 dark:bg-gray-900 group/editimg">
+                                                        <img src={imgUrl} alt={`Imagen ${idx + 1}`} className="w-full h-24 object-cover" />
+                                                        <div className="flex items-center justify-between gap-1 p-1 bg-black/75 text-white text-[10px]">
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => {
+                                                                    editImageReplaceIdxRef.current = idx;
+                                                                    editImageReplaceInputRef.current?.click();
+                                                                }}
+                                                                className="px-1.5 py-0.5 rounded bg-blue-600 hover:bg-blue-500 font-bold cursor-pointer"
+                                                            >
+                                                                Reemplazar
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => setEditTaskData(prev => ({
+                                                                    ...prev,
+                                                                    imageUrls: (prev.imageUrls || []).filter((_, i) => i !== idx)
+                                                                }))}
+                                                                className="p-1 rounded bg-red-600/80 hover:bg-red-600 text-white cursor-pointer"
+                                                                title="Quitar imagen"
+                                                            >
+                                                                <Trash2 size={11} />
+                                                            </button>
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
+                                {/* Video adjunto */}
+                                {(editTaskData.videoUrl || editMediaPanels.video) && (
+                                    <div className="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 space-y-2">
+                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                            <span className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                                                <MonitorPlay size={14} className="text-purple-600 dark:text-purple-400" />
+                                                Video adjunto
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => editVideoInputRef.current?.click()}
+                                                    disabled={Boolean(isUploadingEditMedia)}
+                                                    className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                >
+                                                    {isUploadingEditMedia === 'video' ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+                                                    <span>Subir video</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setEditTaskData(prev => ({ ...prev, videoUrl: '' }));
+                                                        setEditMediaPanels(prev => ({ ...prev, video: false }));
+                                                    }}
+                                                    className="px-2 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                                >
+                                                    <Trash2 size={12} />
+                                                    <span>Quitar</span>
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            value={editTaskData.videoUrl || ''}
+                                            onChange={e => setEditTaskData(prev => ({ ...prev, videoUrl: e.target.value }))}
+                                            placeholder="Enlace de YouTube, Google Drive, Vimeo o video MP4..."
+                                            className="w-full py-1.5 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs outline-none focus:ring-2 focus:ring-purple-500"
+                                        />
+                                    </div>
+                                )}
+
+                                {/* Audio / Nota de voz */}
+                                {(editTaskData.audioUrl || editMediaPanels.audio || recEditPost || upEditPost) && (
+                                    <div className="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 space-y-2">
+                                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                                            <span className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                                                <Mic size={14} className="text-rose-600 dark:text-rose-400" />
+                                                Audio o nota de voz
+                                            </span>
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => editAudioInputRef.current?.click()}
+                                                    disabled={Boolean(isUploadingEditMedia) || recEditPost}
+                                                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                >
+                                                    {isUploadingEditMedia === 'audio' ? <Loader2 size={12} className="animate-spin" /> : <Upload size={12} />}
+                                                    <span>Subir audio</span>
+                                                </button>
+                                                {!recEditPost ? (
+                                                    <button
+                                                        type="button"
+                                                        onClick={startEditPost}
+                                                        disabled={upEditPost || Boolean(isUploadingEditMedia)}
+                                                        className="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                                                    >
+                                                        <Mic size={12} />
+                                                        <span>Grabar voz</span>
+                                                    </button>
+                                                ) : (
+                                                    <>
+                                                        <button
+                                                            type="button"
+                                                            onClick={stopEditPost}
+                                                            className="px-2.5 py-1 rounded-lg bg-red-600 text-white font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                                        >
+                                                            <Square size={11} />
+                                                            <span>Detener ({recTimeEditPost}s)</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={cancelEditPost}
+                                                            className="px-2 py-1 rounded-lg bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 font-bold text-[11px] cursor-pointer"
+                                                        >
+                                                            Cancelar
+                                                        </button>
+                                                    </>
+                                                )}
+                                                {(editTaskData.audioUrl || editMediaPanels.audio) && !recEditPost && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setEditTaskData(prev => ({ ...prev, audioUrl: '' }));
+                                                            setEditMediaPanels(prev => ({ ...prev, audio: false }));
+                                                        }}
+                                                        className="px-2 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                                    >
+                                                        <Trash2 size={12} />
+                                                        <span>Quitar</span>
+                                                    </button>
+                                                )}
+                                            </div>
+                                        </div>
+                                        {recEditPost && (
+                                            <AudioRecordingVisualizer isRecording={recEditPost} recordingTime={recTimeEditPost} isDarkMode={isDarkMode} />
+                                        )}
+                                        {editTaskData.audioUrl && !recEditPost && (
+                                            <AudioPlayer src={editTaskData.audioUrl} title="Audio adjunto" isDarkMode={isDarkMode} />
+                                        )}
+                                    </div>
+                                )}
+
+                                {/* Actividad Genially */}
+                                {(editTaskData.geniallyUrl || editMediaPanels.genially) && (
+                                    <div className="p-2.5 rounded-xl bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="font-bold text-gray-700 dark:text-gray-300 flex items-center gap-1.5">
+                                                <Globe size={14} className="text-cyan-600 dark:text-cyan-400" />
+                                                Actividad Genially
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setEditTaskData(prev => ({ ...prev, geniallyUrl: '' }));
+                                                    setEditMediaPanels(prev => ({ ...prev, genially: false }));
+                                                }}
+                                                className="px-2 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                            >
+                                                <Trash2 size={12} />
+                                                <span>Quitar</span>
+                                            </button>
+                                        </div>
+                                        <input
+                                            type="text"
+                                            value={editTaskData.geniallyUrl || ''}
+                                            onChange={e => setEditTaskData(prev => ({ ...prev, geniallyUrl: e.target.value }))}
+                                            placeholder="Enlace o código iframe de Genially..."
+                                            className="w-full py-1.5 px-2.5 rounded-lg border border-gray-300 dark:border-gray-600 bg-gray-50 dark:bg-gray-900 text-xs outline-none focus:ring-2 focus:ring-cyan-500"
+                                        />
+                                    </div>
+                                )}
+
+                                {/* Accesos rápidos para añadir más multimedia */}
+                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                    {editImages.length === 0 && !editMediaPanels.image && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditMediaPanels(prev => ({ ...prev, image: true }))}
+                                            className="px-2.5 py-1 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:border-emerald-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <ImageIcon size={12} className="text-emerald-500" />
+                                            <span>+ Imagen</span>
+                                        </button>
+                                    )}
+                                    {!editTaskData.videoUrl && !editMediaPanels.video && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditMediaPanels(prev => ({ ...prev, video: true }))}
+                                            className="px-2.5 py-1 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:border-purple-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <MonitorPlay size={12} className="text-purple-500" />
+                                            <span>+ Video</span>
+                                        </button>
+                                    )}
+                                    {!editTaskData.audioUrl && !editMediaPanels.audio && !recEditPost && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditMediaPanels(prev => ({ ...prev, audio: true }))}
+                                            className="px-2.5 py-1 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:border-rose-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <Mic size={12} className="text-rose-500" />
+                                            <span>+ Audio</span>
+                                        </button>
+                                    )}
+                                    {!editTaskData.geniallyUrl && !editMediaPanels.genially && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditMediaPanels(prev => ({ ...prev, genially: true }))}
+                                            className="px-2.5 py-1 rounded-lg bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:border-cyan-400 font-bold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                                        >
+                                            <Globe size={12} className="text-cyan-500" />
+                                            <span>+ Genially</span>
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {!(isKahoot && isEditingKahootQuestions) && (
+                            <div className="flex items-center justify-end gap-2 pt-1">
+                                <button
+                                    type="button"
+                                    onClick={handleCancelEditTask}
+                                    disabled={isSavingTaskEdit}
+                                    className="px-3.5 py-1.5 rounded-xl text-xs font-bold bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                    Cancelar
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={handleSaveEditedTask}
+                                    disabled={isSavingTaskEdit || Boolean(isUploadingEditMedia) || upEditPost}
+                                    className="px-4 py-1.5 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                    {isSavingTaskEdit ? <Loader2 size={13} className="animate-spin" /> : <CheckLine size={14} />}
+                                    <span>{isSavingTaskEdit ? 'Guardando...' : 'Guardar cambios'}</span>
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                );
+            })()}
+
+            {/* Descripción en modo lectura */}
+            {!isEditingTask && (
                 <div className="my-2 w-full">
                     {showTranslated && (translatedDescription || translatedTitle) ? (
                         <div className="space-y-1.5 animate-in fade-in duration-300 w-full">
@@ -2862,7 +3718,7 @@ const TaskCard = React.memo(({
             )}
 
             {/* Módulo Interactivo de Encuesta (Poll) */}
-            {isPoll && task.poll?.options?.length > 0 && (() => {
+            {!isEditingTask && isPoll && task.poll?.options?.length > 0 && (() => {
                 const poll = task.poll;
                 const isMultiple = Boolean(poll.isMultipleChoice);
                 const options = poll.options || [];
@@ -3145,64 +4001,20 @@ const TaskCard = React.memo(({
                                     <div className="flex justify-end gap-2 pt-2 border-t border-gray-200 dark:border-gray-800">
                                         <button
                                             type="button"
-                                            onClick={() => {
-                                                setIsEditingKahootQuestions(false);
-                                                if (isEditingTask) setIsEditingTask(false);
-                                            }}
-                                            className="px-4 py-2 rounded-xl text-xs font-bold bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 cursor-pointer"
+                                            onClick={handleCancelEditTask}
+                                            disabled={isSavingTaskEdit}
+                                            className="px-4 py-2 rounded-xl text-xs font-bold bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 cursor-pointer disabled:opacity-50"
                                         >
                                             Cancelar
                                         </button>
                                         <button
                                             type="button"
-                                            onClick={async () => {
-                                                if (isEditingTask && !editTaskData.title.trim()) {
-                                                    return showMessage("El título no puede estar vacío.");
-                                                }
-                                                const validation = validateKahootConfig(editedKahootQuestions);
-                                                if (!validation.valid) {
-                                                    return showMessage(`⚠️ ${validation.error}`);
-                                                }
-                                                try {
-                                                    const reconciledParticipants = reconcileKahootParticipantsAfterEdit(
-                                                        kahoot.participants || {},
-                                                        validation.normalizedQuestions
-                                                    );
-                                                    const clampedQIdx = Math.max(
-                                                        0,
-                                                        Math.min(
-                                                            Number(kahoot.currentQuestionIndex) || 0,
-                                                            Math.max(0, validation.normalizedQuestions.length - 1)
-                                                        )
-                                                    );
-                                                    const updates = {
-                                                        kahoot: {
-                                                            ...kahoot,
-                                                            questions: validation.normalizedQuestions,
-                                                            participants: reconciledParticipants,
-                                                            currentQuestionIndex: clampedQIdx,
-                                                            musicEnabled: kahoot.musicEnabled !== false,
-                                                            allowNicknameChange: kahoot.allowNicknameChange !== false,
-                                                            updatedAt: Date.now()
-                                                        }
-                                                    };
-                                                    if (isEditingTask) {
-                                                        updates.title = editTaskData.title.trim();
-                                                        updates.description = editTaskData.description.trim();
-                                                        updates.geniallyUrl = editTaskData.geniallyUrl ? extractGeniallyUrl(editTaskData.geniallyUrl.trim()) : '';
-                                                        updates.hideDate = Boolean(editTaskData.hideDate);
-                                                    }
-                                                    await updateTaskDoc(updates);
-                                                    setIsEditingKahootQuestions(false);
-                                                    if (isEditingTask) setIsEditingTask(false);
-                                                    showMessage("Cambios guardados.");
-                                                } catch (err) {
-                                                    showMessage("No se pudieron guardar los cambios.");
-                                                }
-                                            }}
-                                            className="px-5 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-fuchsia-600 to-purple-600 hover:from-fuchsia-700 hover:to-purple-700 text-white shadow-md"
+                                            onClick={handleSaveEditedTask}
+                                            disabled={isSavingTaskEdit || Boolean(isUploadingEditMedia) || upEditPost}
+                                            className="px-5 py-2 rounded-xl text-xs font-black bg-gradient-to-r from-fuchsia-600 to-purple-600 hover:from-fuchsia-700 hover:to-purple-700 text-white shadow-md inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                                         >
-                                            Guardar cambios
+                                            {isSavingTaskEdit && <Loader2 size={13} className="animate-spin" />}
+                                            <span>{isSavingTaskEdit ? 'Guardando...' : 'Guardar cambios'}</span>
                                         </button>
                                     </div>
                                 </div>
@@ -4277,14 +5089,14 @@ const TaskCard = React.memo(({
             })()}
 
             {/* Audio adjunto */}
-            {!isEvaluation && task.audioUrl && (
+            {!isEditingTask && !isEvaluation && task.audioUrl && (
                 <div className="mt-2.5">
                     <AudioPlayer src={task.audioUrl} title="Audio adjunto" isDarkMode={isDarkMode} />
                 </div>
             )}
 
             {/* Carrusel de Imágenes estilo Instagram (1 a 4 imágenes) */}
-            {(task.imageUrls?.length > 0 || task.imageUrl) && (
+            {!isEditingTask && (task.imageUrls?.length > 0 || task.imageUrl) && (
                 <div className="mt-3 w-full">
                     <ImageCarousel 
                         images={task.imageUrls?.length > 0 ? task.imageUrls : [task.imageUrl]} 
@@ -4295,7 +5107,7 @@ const TaskCard = React.memo(({
             )}
 
             {/* Video adjunto (YouTube o Directo) - Se oculta en publicaciones de evaluaciones para evitar que los estudiantes vean el audio o hagan trampa antes de iniciar */}
-            {!isEvaluation && task.videoUrl && (
+            {!isEditingTask && !isEvaluation && task.videoUrl && (
                 <div className="mt-3 rounded-2xl overflow-hidden shadow-sm">
                     <CustomVideoPlayer 
                         src={task.videoUrl} 
@@ -4306,7 +5118,7 @@ const TaskCard = React.memo(({
             )}
 
             {/* Actividad Interactiva Genially */}
-            {!isEvaluation && task.geniallyUrl && (
+            {!isEditingTask && !isEvaluation && task.geniallyUrl && (
                 <div className="mt-3">
                     <GeniallyEmbedPlayer 
                         url={task.geniallyUrl} 
@@ -4317,7 +5129,7 @@ const TaskCard = React.memo(({
             )}
 
             {/* Archivo adjunto o Video directo */}
-            {!isBook3D && (task.fileUrl || task.pdfUrl) && (() => {
+            {!isEditingTask && !isBook3D && (task.fileUrl || task.pdfUrl) && (() => {
                 const docUrl = task.fileUrl || task.pdfUrl;
                 const cleanName = (task.fileName || '').trim().toLowerCase();
                 const isPdfDoc = cleanName.endsWith('.pdf') || cleanName.includes('.pdf') || docUrl.toLowerCase().includes('.pdf') || docUrl.startsWith('data:application/pdf');
@@ -4345,6 +5157,15 @@ const TaskCard = React.memo(({
                         }`}
                         title={isRenamingDoc ? undefined : "Clic para abrir vista previa del documento"}
                     >
+                        {role === 'teacher' && (
+                            <input
+                                ref={quickReplaceDocInputRef}
+                                type="file"
+                                onChange={handleQuickReplaceDoc}
+                                onClick={e => e.stopPropagation()}
+                                className="hidden"
+                            />
+                        )}
                         <div className="flex items-center gap-3 min-w-0 pr-2 flex-1">
                             <div className="w-10 h-10 rounded-xl bg-red-500/10 border border-red-500/20 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0 shadow-2xs">
                                 <FileDocIcon size={22} className="text-[#AD3333] dark:text-red-400" />
@@ -4404,14 +5225,28 @@ const TaskCard = React.memo(({
                                             {task.fileName || (isPdfDoc ? 'Documento PDF' : 'Documento adjunto')}
                                         </span>
                                         {role === 'teacher' && (
-                                            <button
-                                                type="button"
-                                                onClick={handleStartRenameDoc}
-                                                className="p-1 rounded-md text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors cursor-pointer"
-                                                title="Cambiar nombre al archivo"
-                                            >
-                                                <Edit3 size={12} />
-                                            </button>
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    onClick={handleStartRenameDoc}
+                                                    className="p-1 rounded-md text-gray-400 hover:text-blue-500 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors cursor-pointer"
+                                                    title="Cambiar nombre al archivo"
+                                                >
+                                                    <Edit3 size={12} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        quickReplaceDocInputRef.current?.click();
+                                                    }}
+                                                    disabled={isReplacingQuickDoc}
+                                                    className="p-1 rounded-md text-gray-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors cursor-pointer disabled:opacity-50"
+                                                    title="Reemplazar documento"
+                                                >
+                                                    {isReplacingQuickDoc ? <Loader2 size={12} className="animate-spin text-emerald-600" /> : <Upload size={12} />}
+                                                </button>
+                                            </>
                                         )}
                                     </div>
                                     <span className="text-[10px] text-gray-500 font-medium flex items-center gap-1.5 mt-0.5">
@@ -5061,7 +5896,21 @@ const TaskCard = React.memo(({
                                                     </button>
                                                 )}
                                                 {isOwner && !isEditing && (
-                                                    <button onClick={() => {setEditingCommentId(cid); setEditCommentText(c.text);}} className="p-1 rounded-lg text-gray-400 hover:text-blue-500 transition-colors" title="Editar"><Edit3 size={13}/></button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => {
+                                                            setEditingCommentId(cid);
+                                                            setEditCommentTitle(c.title || '');
+                                                            setEditCommentText(c.text || '');
+                                                            setEditCommentFileUrl(c.fileUrl || '');
+                                                            setEditCommentFileName(c.fileName || '');
+                                                            editCommentTempUrlsRef.current = [];
+                                                        }}
+                                                        className="p-1 rounded-lg text-gray-400 hover:text-blue-500 transition-colors"
+                                                        title="Editar"
+                                                    >
+                                                        <Edit3 size={13} />
+                                                    </button>
                                                 )}
                                                 {(role === 'teacher' || isOwner) && !isEditing && (
                                                     <button onClick={() => confirmAction("¿Desea borrar este comentario?", () => handleDeleteComment(cid, c.author))} className="p-1 rounded-lg text-gray-400 hover:text-red-500 transition-colors" title="Eliminar"><Trash2 size={13}/></button>
@@ -5070,7 +5919,7 @@ const TaskCard = React.memo(({
                                         </div>
 
                                         {/* Título del aporte (Foros principales) alineado y en MAYÚSCULAS */}
-                                        {c.title && !isReply && (
+                                        {c.title && !isReply && !isEditing && (
                                             <div className="mt-1.5 pb-1 border-b border-emerald-500/20">
                                                 <h5 className="font-extrabold text-xs uppercase tracking-wide text-emerald-800 dark:text-emerald-300 leading-snug">
                                                     {String(c.title || '').toUpperCase()}
@@ -5078,13 +5927,94 @@ const TaskCard = React.memo(({
                                             </div>
                                         )}
 
-                                        {isEditing ? (
-                                            <div className="mt-2 flex gap-1.5 items-center">
-                                                <input className="py-1.5 px-2.5 text-xs flex-1 rounded-xl outline-none border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900" value={editCommentText} onChange={e => setEditCommentText(e.target.value)} />
-                                                <button onClick={saveEditedComment} className="p-1.5 rounded-lg text-green-600 hover:bg-green-50"><CheckCheck size={16}/></button>
-                                                <button onClick={() => setEditingCommentId(null)} className="p-1.5 rounded-lg text-red-500 hover:bg-red-50"><X size={16}/></button>
-                                            </div>
-                                        ) : (
+                                        {isEditing ? (() => {
+                                            const canEditCommentAttachment = role === 'teacher' || (!isLocked && (c.grade === undefined || c.grade === null || c.grade === ''));
+                                            return (
+                                                <div className="mt-2 space-y-2">
+                                                    {(c.title || (isForum && !isReply)) && (
+                                                        <input
+                                                            type="text"
+                                                            className="w-full py-1 px-2.5 text-xs font-bold rounded-xl outline-none border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900"
+                                                            value={editCommentTitle}
+                                                            onChange={e => setEditCommentTitle(e.target.value)}
+                                                            placeholder="Título del aporte..."
+                                                        />
+                                                    )}
+                                                    <div className="flex gap-1.5 items-center">
+                                                        <input
+                                                            className="py-1.5 px-2.5 text-xs flex-1 rounded-xl outline-none border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-900"
+                                                            value={editCommentText}
+                                                            onChange={e => setEditCommentText(e.target.value)}
+                                                            placeholder="Escribe tu comentario o entrega..."
+                                                        />
+                                                        <button
+                                                            type="button"
+                                                            onClick={saveEditedComment}
+                                                            disabled={isUploadingEditCommentFile}
+                                                            className="p-1.5 rounded-lg text-green-600 hover:bg-green-50 disabled:opacity-50"
+                                                            title="Guardar cambios"
+                                                        >
+                                                            {isUploadingEditCommentFile ? <Loader2 size={15} className="animate-spin" /> : <CheckCheck size={16} />}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            onClick={handleCancelEditComment}
+                                                            className="p-1.5 rounded-lg text-red-500 hover:bg-red-50"
+                                                            title="Cancelar"
+                                                        >
+                                                            <X size={16} />
+                                                        </button>
+                                                    </div>
+                                                    {canEditCommentAttachment && (
+                                                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                                            <input
+                                                                ref={editCommentFileInputRef}
+                                                                type="file"
+                                                                onChange={handleEditCommentFileUpload}
+                                                                className="hidden"
+                                                            />
+                                                            {editCommentFileUrl ? (
+                                                                <div className="flex items-center gap-1.5 flex-wrap px-2.5 py-1 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700">
+                                                                    <FileDocIcon size={13} className="text-[#AD3333] shrink-0" />
+                                                                    <input
+                                                                        type="text"
+                                                                        value={editCommentFileName}
+                                                                        onChange={e => setEditCommentFileName(e.target.value)}
+                                                                        placeholder="Nombre del archivo..."
+                                                                        className="text-[11px] font-semibold bg-transparent outline-none max-w-[150px] text-gray-800 dark:text-gray-200"
+                                                                    />
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => editCommentFileInputRef.current?.click()}
+                                                                        disabled={isUploadingEditCommentFile}
+                                                                        className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 font-bold hover:underline cursor-pointer"
+                                                                    >
+                                                                        Reemplazar
+                                                                    </button>
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => { setEditCommentFileUrl(''); setEditCommentFileName(''); }}
+                                                                        className="text-red-500 hover:underline font-bold cursor-pointer"
+                                                                    >
+                                                                        Quitar
+                                                                    </button>
+                                                                </div>
+                                                            ) : (
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => editCommentFileInputRef.current?.click()}
+                                                                    disabled={isUploadingEditCommentFile}
+                                                                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-300 font-bold inline-flex items-center gap-1 hover:border-blue-400 cursor-pointer"
+                                                                >
+                                                                    <PaperclipIcon size={12} />
+                                                                    <span>Adjuntar documento</span>
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })() : (
                                             <div className="flex flex-col gap-2 mt-1.5">
                                                 {role === 'teacher' && revealedComments[`edit-${cid}`] && c.editHistory && c.editHistory.length > 0 && (
                                                     <div className="mb-2 p-2 rounded-xl bg-amber-50/90 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 text-[11px] text-gray-800 dark:text-gray-200 animate-in fade-in shadow-xs">
